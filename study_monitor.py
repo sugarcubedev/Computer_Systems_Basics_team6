@@ -1,8 +1,16 @@
-"""Study Monitor demo rollback, based on v4.1-eye-only-lcd1.
+"""Study Monitor v4.2.1: eye-only monitoring with repeatable calibration.
 
-Calibrate once at startup. No automatic recalibration or VIDEO-mode changes.
-Accept near-zero EAR during monitoring, while retaining the original separate
-open-eye calibration sample gate. Restart the process for a new participant.
+v4.2.1 fixes (closing the eyes caused a 15 s recalibration instead of Dozzy):
+  - A fully closed eye (EAR < 0.025) is a valid CLOSED measurement, not
+    EYE_GEOMETRY_UNRELIABLE.
+  - CLOSED also accepts an asymmetric closure using per-eye normalized EAR
+    (mean <= close ratio and each eye <= open ratio).
+  - UNCERTAIN (face and eyes measured, EAR only partly lowered) no longer
+    counts toward automatic recalibration; only NO_FACE / unusable geometry does.
+  - Closure time is credited at real frame intervals (low-FPS Raspberry Pi) and
+    survives short UNCERTAIN/UNKNOWN interruptions up to 1 s.
+  - DozeTime keeps increasing for the whole Dozzy episode, so the MCU alert
+    (Dozzy and DozeTime > 10 s) is not cut off by a momentary tracking miss.
 
 Based on the user's original working study_monitor.py.
 Current scope:
@@ -10,13 +18,19 @@ Current scope:
   2. Reliable eye reopening with normalized LEFT/RIGHT evidence after a blink or long closure.
   3. EAR smoothing (3-frame moving mean) and visible eye landmarks.
   4. Honest UNKNOWN tracking status; PERCLOS is diagnostic only.
+  5. Recalibrate after 15 s without a face or with unusable eye geometry,
+     or press R in the camera window. Low EAR / CLOSED / UNCERTAIN never
+     triggers automatic recalibration.
 
 MQTT and optional serial interfaces from the original are preserved.
-Original MQTT/LCD progress messages and IMAGE-mode detection are preserved.
+Existing MQTT/LCD progress fields are preserved. No firmware changes are needed
+for receivers that already understand those fields. No automatic identity
+recognition is performed: for an immediate visitor change, press R.
 
 Commands:
     python study_monitor.py --source 0
     python study_monitor.py --source 0 --no-display
+    python study_monitor.py --source auto --mqtt-host 10.42.0.173
     python study_monitor.py --simulate
     python study_monitor.py --version
 """
@@ -30,7 +44,7 @@ from pathlib import Path
 from statistics import median
 import time
 
-VERSION = '4.1-demo-low-ear-fix'
+VERSION = '4.2.1-eye-only-auto-recalibration'
 EYE_LEFT = (33, 160, 158, 133, 153, 144)
 EYE_RIGHT = (362, 385, 387, 263, 373, 380)
 
@@ -43,30 +57,51 @@ def eye_aspect_ratio(points, ids, width, height):
         return math.hypot(a[0] - b[0], a[1] - b[1])
 
     horizontal = dist(p[0], p[3])
-    if not math.isfinite(horizontal) or horizontal < 5.0:
+    if horizontal < 5.0:
         return None
     value = (dist(p[1], p[5]) + dist(p[2], p[4])) / (2.0 * horizontal)
-    # Closed eyes can produce EAR near zero; do not discard real CLOSED data.
+    # v4.2.1: a fully closed eye legitimately gives an EAR near 0. Rejecting
+    # values below 0.025 turned real closure into UNKNOWN, which blocked Dozzy
+    # and started the 15 s recalibration timer. Only reject implausibly LARGE
+    # values (broken landmarks); horizontal >= 5 px still guards tiny eyes.
     if not math.isfinite(value) or not (0.0 <= value <= 0.75):
         return None
     return value
 
 
+def closed_by_profile(profile, left, right, close_ratio=None, open_ratio=None):
+    """Return True if (left, right) EAR is CLOSED under a calibrated profile.
+
+    CLOSED when both eyes are below their own close threshold (original rule),
+    OR when the two eyes' baseline-normalized mean is <= close ratio and
+    neither eye is above the open ratio (asymmetric closure: one eyelid's
+    landmarks often drop less than the other's).
+    """
+    if left is None or right is None:
+        return False
+    if left <= profile['threshold_left'] and right <= profile['threshold_right']:
+        return True
+    close_ratio = close_ratio if close_ratio is not None else profile.get('close_ratio', 0.70)
+    open_ratio = open_ratio if open_ratio is not None else profile.get('open_ratio', 0.80)
+    base_left = profile.get('baseline_left', profile['threshold_left'] / close_ratio)
+    base_right = profile.get('baseline_right', profile['threshold_right'] / close_ratio)
+    if base_left <= 0 or base_right <= 0:
+        return False
+    ratio_left = left / base_left
+    ratio_right = right / base_right
+    return (max(ratio_left, ratio_right) <= open_ratio and
+            (ratio_left + ratio_right) / 2 <= close_ratio)
+
+
 def read_eyes(points, width, height):
     face_width = (max(pt.x for pt in points) - min(pt.x for pt in points)) * width
-    if not math.isfinite(face_width) or face_width < 85.0:
+    if face_width < 85.0:
         return None, None, 'FACE_TOO_SMALL'
     left = eye_aspect_ratio(points, EYE_LEFT, width, height)
     right = eye_aspect_ratio(points, EYE_RIGHT, width, height)
     if left is None or right is None:
         return None, None, 'EYE_GEOMETRY_UNRELIABLE'
     return left, right, 'OK'
-
-
-def calibration_sample_usable(left, right):
-    """Retain the original range when learning the OPEN-eye baseline only."""
-    return all(value is not None and math.isfinite(value) and 0.025 <= value <= 0.75
-               for value in (left, right))
 
 
 class EyeCalibrator:
@@ -96,11 +131,12 @@ class EyeCalibrator:
         self.last_valid = None
         self.left_samples.clear()
         self.right_samples.clear()
+        self.profile = None
 
     def observe(self, t, left, right):
         if self.ready:
             return False
-        if not calibration_sample_usable(left, right):
+        if left is None or right is None:
             if self.last_valid is not None and t - self.last_valid > 1.0:
                 self.reset()
             return False
@@ -144,7 +180,8 @@ class StudyMonitor:
 
     def __init__(self, profile, closed_seconds=10.0, recovery_seconds=0.5,
                  mean_window=3, no_face_seconds=4.0,
-                 recovery_mean_ratio=0.72, recovery_min_ratio=0.60):
+                 recovery_mean_ratio=0.72, recovery_min_ratio=0.60,
+                 max_gap=1.0, max_frame_credit=0.5):
         self.profile = profile
         self.closed_seconds = closed_seconds
         self.recovery_seconds = recovery_seconds
@@ -153,10 +190,18 @@ class StudyMonitor:
         self.close_right = profile['threshold_right']
         self.open_left = profile['reopen_threshold_left']
         self.open_right = profile['reopen_threshold_right']
+        self.close_ratio = profile.get('close_ratio', 0.70)
+        self.open_ratio = profile.get('open_ratio', 0.80)
         # Normalize each eye by its own baseline; do not require both eyes to
         # independently clear the strict (0.8x) reopen threshold.
-        self.baseline_left = profile.get('baseline_left', self.close_left / 0.70)
-        self.baseline_right = profile.get('baseline_right', self.close_right / 0.70)
+        self.baseline_left = profile.get('baseline_left', self.close_left / self.close_ratio)
+        self.baseline_right = profile.get('baseline_right', self.close_right / self.close_ratio)
+        # v4.2.1 timing: on a Raspberry Pi, MediaPipe often runs at 3-6 FPS.
+        # The old 0.15 s per-frame credit and 0.35 s gap limit made a real
+        # 10 s closure count as 11-17 s, or never reach Dozzy below ~3 FPS.
+        self.max_gap = max_gap
+        self.max_frame_credit = max_frame_credit
+        self.doze_since = None
         self.recovery_mean_ratio = recovery_mean_ratio
         self.recovery_min_ratio = recovery_min_ratio
         self.mean_left = deque(maxlen=mean_window)
@@ -194,7 +239,12 @@ class StudyMonitor:
         strong_open = avg_left >= self.open_left and avg_right >= self.open_right
         balanced_open = (min(ratio_left, ratio_right) >= self.recovery_min_ratio
                          and (ratio_left + ratio_right) / 2 >= self.recovery_mean_ratio)
-        if avg_left <= self.close_left and avg_right <= self.close_right:
+        # v4.2.1: mirror of balanced_open for closure. Previously both eyes had
+        # to pass their own 0.7x threshold; if one eyelid's landmarks dropped
+        # only to ~0.75x, real closure stayed UNCERTAIN, never became Dozzy,
+        # and the watchdog recalibrated after 15 s.
+        if closed_by_profile(self.profile, avg_left, avg_right,
+                             self.close_ratio, self.open_ratio):
             label = 'CLOSED'
         elif strong_open or balanced_open:
             label = 'OPEN'
@@ -226,11 +276,12 @@ class StudyMonitor:
         self._update_perclos(t, eye)
 
         if eye in ('OPEN', 'CLOSED'):
-            # Intermittent UNKNOWN/UNCERTAIN frames <=0.35 s may be ignored,
-            # but their full duration is not credited as eye-open/closed time.
+            # Consecutive same-label frames are credited at the real frame
+            # interval (capped per frame). Short UNKNOWN/UNCERTAIN interruptions
+            # up to max_gap keep the running closure/open timer.
             dt = 0.0 if self.last_valid_t is None else t - self.last_valid_t
-            same_eyes = eye == self.last_eye_label and 0 < dt <= 0.35
-            credit = min(dt, 0.15) if same_eyes else 0.0
+            same_eyes = eye == self.last_eye_label and 0 < dt <= self.max_gap
+            credit = min(dt, self.max_frame_credit) if same_eyes else 0.0
             if eye == 'CLOSED':
                 self.closed_duration = self.closed_duration + credit if same_eyes else 0.0
                 self.open_duration = 0.0
@@ -245,21 +296,26 @@ class StudyMonitor:
             if self.state == 'Empty':
                 self.state = 'Study'
             if eye == 'CLOSED' and self.closed_duration >= self.closed_seconds:
+                if self.state != 'Dozzy':
+                    # Start of this closure episode; DozeTime counts from here.
+                    self.doze_since = t - self.closed_duration
                 self.state = 'Dozzy'
                 self.last_reason = 'Eyes continuously CLOSED for alert threshold'
             elif eye == 'OPEN' and self.state == 'Dozzy' and self.open_duration >= self.recovery_seconds:
                 self.state = 'Study'
+                self.doze_since = None
                 self.last_reason = 'Eyes reliably OPEN for recovery threshold'
             elif self.state == 'Study':
                 self.last_reason = ('Eye OPEN' if eye == 'OPEN' else 'Eyes CLOSED, alert threshold not reached')
         else:
-            if self.last_valid_t is None or t - self.last_valid_t > 0.5:
+            if self.last_valid_t is None or t - self.last_valid_t > self.max_gap:
                 self.closed_duration = 0.0
                 self.open_duration = 0.0
                 self.last_eye_label = 'UNKNOWN'
             self.last_reason = f'No reliable eye decision: {tracking if eye == "UNKNOWN" else eye}'
             if not face_present and (self.last_face_t is None or t - self.last_face_t >= self.no_face_seconds):
                 self.state = 'Empty'
+                self.doze_since = None
                 self.closed_duration = 0.0
                 self.open_duration = 0.0
                 self.last_eye_label = 'UNKNOWN'
@@ -269,11 +325,16 @@ class StudyMonitor:
 
     def snapshot(self, t, eye):
         smooth_left, smooth_right = self.last_smoothed
-        # Important: DozeTime is the total continuous eye-closure episode duration
-        # once Dozzy, NOT time since Dozzy classification. This maintains the
-        # original UNO Q MCU alert rule (Dozzy and DozeTime > 10s) without
-        # imposing an unintended second 10-second delay.
-        doze_time = self.closed_duration if self.state == 'Dozzy' else 0.0
+        # Important: DozeTime is the eye-closure episode duration once Dozzy,
+        # measured from the start of the closure (NOT from the Dozzy
+        # classification), so the UNO Q MCU alert rule (Dozzy and DozeTime > 10s)
+        # has no second 10-second delay. v4.2.1: it keeps increasing for the
+        # whole Dozzy episode; a momentary UNCERTAIN/UNKNOWN frame no longer
+        # drops it to 0 and silences the vibration while still Dozzy.
+        if self.state == 'Dozzy' and self.doze_since is not None:
+            doze_time = max(t - self.doze_since, self.closed_duration)
+        else:
+            doze_time = 0.0
         valid = eye in ('OPEN', 'CLOSED')
         ratio = ((smooth_left + smooth_right) / 2 if smooth_left is not None and smooth_right is not None else None)
         return {
@@ -297,6 +358,241 @@ class StudyMonitor:
             'DecisionValid': valid,
             'DecisionReason': self.last_reason,
         }
+
+
+class RecalibrationWatchdog:
+    """Time unusable observations, never a low EAR, CLOSED or UNCERTAIN.
+
+    Empty is an output state, not a measurement-quality flag. Count from the
+    first missing face instead of waiting for StudyMonitor's Empty timeout.
+    While Dozzy, only a full no-face timeout may request automatic recalibration.
+
+    v4.2.1: UNCERTAIN means the face and both eyes WERE measured, but the EAR
+    sits between the CLOSED and OPEN thresholds - i.e. the eyes are closing or
+    half-closed. Counting it as "unusable" made eye closure itself trigger a
+    15 s recalibration (and could learn half-closed eyes as the new baseline).
+    Only NO_FACE and unusable geometry (UNKNOWN) count now.
+    """
+
+    def __init__(self, timeout=15.0):
+        self.timeout = timeout
+        self.reset()
+
+    def reset(self):
+        self.bad_since = None
+        self.no_face_since = None
+        self.blocked = False
+
+    def update(self, t, face_present, eye, tracking='OK', student_state='Study'):
+        self.blocked = False
+        if face_present:
+            self.no_face_since = None
+        elif self.no_face_since is None:
+            self.no_face_since = t
+
+        if (self.no_face_since is not None and
+                t - self.no_face_since >= self.timeout):
+            return 'NO_FACE_TIMEOUT'
+
+        measured = face_present and tracking == 'OK' and eye in ('OPEN', 'CLOSED', 'UNCERTAIN')
+        if measured:
+            self.bad_since = None
+            return None
+
+        # Do not learn a sleeping user's closed/poorly tracked eyes as OPEN.
+        # Missing face still has its independent timer above.
+        if student_state == 'Dozzy':
+            self.bad_since = None
+            self.blocked = face_present
+            return None
+
+        if self.bad_since is None:
+            self.bad_since = t
+        if t - self.bad_since >= self.timeout:
+            return 'UNRELIABLE_EYES_TIMEOUT'
+        return None
+
+    def elapsed(self, t):
+        starts = [s for s in (self.bad_since, self.no_face_since) if s is not None]
+        return max(0.0, t - min(starts)) if starts else 0.0
+
+
+class StudySession:
+    """Own calibration/monitoring lifetimes without restarting camera or MQTT.
+
+    The v4.1 EAR classifier and state machine are reused unchanged. Recalibration
+    creates fresh instances, so no old means, closure timers or PERCLOS history
+    can leak into the next participant's measurements.
+    """
+
+    def __init__(self, args):
+        self.args = args
+        self.watchdog = RecalibrationWatchdog(args.recalibrate_after)
+        self.monitor = None
+        self.calibrator = None
+        self.completed_profile = None
+        self.calibration_cycle = 0
+        self.calibration_reason = 'SKIPPED'
+        self.reference_profile = None
+        self.prepare_started = None
+        self.prepare_seconds = 0.0
+        self.last_usable = None
+        self.absent_since = None
+        self.calibration_enabled = not args.no_calibration
+        if args.no_calibration:
+            profile = {
+                'threshold_left': args.threshold,
+                'threshold_right': args.threshold,
+                'reopen_threshold_left': args.threshold * args.ear_open_ratio / args.ear_close_ratio,
+                'reopen_threshold_right': args.threshold * args.ear_open_ratio / args.ear_close_ratio,
+                'close_ratio': args.ear_close_ratio,
+                'open_ratio': args.ear_open_ratio,
+            }
+            self.monitor = self._new_monitor(profile)
+        else:
+            self._begin_calibration('STARTUP')
+
+    def _new_monitor(self, profile):
+        return StudyMonitor(
+            profile, self.args.closed_seconds, self.args.recovery_seconds,
+            self.args.mean_window, recovery_mean_ratio=self.args.recovery_mean_ratio,
+            recovery_min_ratio=self.args.recovery_min_ratio)
+
+    def _begin_calibration(self, reason, reference_profile=None, absent_since=None):
+        self.calibration_cycle += 1
+        self.calibration_reason = reason
+        self.calibration_enabled = True
+        self.calibrator = EyeCalibrator(
+            duration=self.args.calibration_seconds,
+            close_ratio=self.args.ear_close_ratio,
+            open_ratio=self.args.ear_open_ratio)
+        self.monitor = None
+        self.completed_profile = None
+        self.reference_profile = reference_profile
+        self.prepare_seconds = 0.0 if reason == 'STARTUP' else 2.0
+        self.prepare_started = None
+        self.last_usable = None
+        self.absent_since = absent_since
+        self.watchdog.reset()
+
+    def request_recalibration(self, reason='MANUAL'):
+        # Explicit new-user request: an old person's thresholds must not reject
+        # a new participant whose naturally OPEN eyes have lower EAR values.
+        self._begin_calibration(reason)
+
+    def _monitor_record(self, record, t):
+        enabled = self.calibration_enabled and not self.args.no_auto_recalibration
+        elapsed = self.watchdog.elapsed(t) if enabled else 0.0
+        pending = enabled and (self.watchdog.bad_since is not None or
+                               self.watchdog.no_face_since is not None)
+        record.update({
+            'Version': VERSION,
+            'CalibrationStatus': 'READY' if self.calibration_enabled else 'SKIPPED',
+            'SystemStatus': 'MONITORING', 'Calibrating': False, 'CalibSec': 0,
+            'CalibrationCycle': self.calibration_cycle,
+            'CalibrationReason': self.calibration_reason,
+            'AutoRecalibrationEnabled': enabled,
+            'AutoRecalibrateAfter': self.args.recalibrate_after,
+            'PoorTrackingSeconds': round(elapsed, 2),
+            'RecalibrationInSeconds': round(max(0.0, self.args.recalibrate_after - elapsed), 2) if pending else None,
+            'RecalibrationBlocked': self.watchdog.blocked,
+        })
+        return record
+
+    def _calibration_record(self, t, stage, tracking, prepare_remaining=0.0):
+        remaining = self.calibrator.remaining(t)
+        elapsed = self.calibrator.duration - remaining
+        messages = {
+            'WAIT_FACE': 'Look at camera; waiting for reliable eye landmarks',
+            'WAIT_EYES_OPEN': 'Keep eyes naturally OPEN; old CLOSED-like samples are excluded',
+            'PREPARE': 'New calibration: keep eyes naturally OPEN in your study posture',
+            'CALIBRATING': 'Collecting a new personal OPEN-eye baseline',
+        }
+        return {
+            'StudentState': 'Empty', 'DozeTime': 0.0, 'BlinkCount': 0,
+            'EAR': None, 'PERCLOS': 0.0, 'EAR_Left': None, 'EAR_Right': None,
+            'EyeStatus': 'UNKNOWN', 'ClosedSeconds': 0.0, 'OpenSeconds': 0.0,
+            'TrackingStatus': tracking, 'DecisionValid': False,
+            'DecisionReason': messages[stage], 'Version': VERSION,
+            # Use existing UNO Q phase names. More specific information stays
+            # in CalibrationStatus for the Pi overlay and JSONL diagnostics.
+            'SystemStatus': 'CALIBRATING' if stage == 'CALIBRATING' else 'WAIT_FACE',
+            'Calibrating': True, 'CalibSec': int(elapsed),
+            'CalibrationStatus': stage,
+            'CalibrationCycle': self.calibration_cycle,
+            'CalibrationReason': self.calibration_reason,
+            'CalibrationTotalSeconds': self.calibrator.duration,
+            'CalibrationRemainingSeconds': round(remaining, 2),
+            'CalibrationSamples': len(self.calibrator.left_samples),
+            'PrepareRemainingSeconds': round(max(0.0, prepare_remaining), 2),
+            'AutoRecalibrationEnabled': not self.args.no_auto_recalibration,
+            'AutoRecalibrateAfter': self.args.recalibrate_after,
+            'PoorTrackingSeconds': 0.0, 'RecalibrationInSeconds': None,
+            'RecalibrationBlocked': False,
+        }
+
+    def _collect_calibration(self, t, face_present, left, right, tracking):
+        if face_present:
+            self.absent_since = None
+        else:
+            if self.absent_since is None:
+                self.absent_since = t
+            if t - self.absent_since >= self.args.recalibrate_after:
+                # A prolonged empty seat ends the old person's reference even
+                # if the timeout happened while already waiting to recalibrate.
+                self.reference_profile = None
+
+        usable = face_present and tracking == 'OK' and left is not None and right is not None
+        # Same CLOSED rule as monitoring (incl. asymmetric closure), so the
+        # same person's closed eyes are never learned as the new OPEN baseline.
+        closed_like = (usable and self.reference_profile is not None and
+                       closed_by_profile(self.reference_profile, left, right))
+        if not usable or closed_like:
+            self.calibrator.observe(t, None, None)
+            if self.last_usable is None or t - self.last_usable > 1.0:
+                self.prepare_started = None
+            stage = 'WAIT_EYES_OPEN' if closed_like else 'WAIT_FACE'
+            return self._calibration_record(t, stage, tracking)
+
+        if self.last_usable is not None and t - self.last_usable > 1.0:
+            self.calibrator.reset()
+            self.prepare_started = None
+        self.last_usable = t
+        if self.prepare_started is None:
+            self.prepare_started = t
+        prepare_remaining = self.prepare_seconds - (t - self.prepare_started)
+        if prepare_remaining > 0:
+            return self._calibration_record(t, 'PREPARE', tracking, prepare_remaining)
+
+        if self.calibrator.observe(t, left, right):
+            profile = self.calibrator.profile
+            profile['calibration_cycle'] = self.calibration_cycle
+            profile['calibration_reason'] = self.calibration_reason
+            self.completed_profile = dict(profile)
+            self.monitor = self._new_monitor(profile)
+            self.reference_profile = None
+            self.watchdog.reset()
+            record = self.monitor.update(t, face_present, left, right, tracking)
+            return self._monitor_record(record, t)
+        return self._calibration_record(t, 'CALIBRATING', tracking)
+
+    def update(self, t, face_present, left=None, right=None, tracking='OK'):
+        self.completed_profile = None
+        if self.monitor is None:
+            return self._collect_calibration(t, face_present, left, right, tracking)
+
+        record = self.monitor.update(t, face_present, left, right, tracking)
+        if self.calibration_enabled and not self.args.no_auto_recalibration:
+            reason = self.watchdog.update(t, face_present, record['EyeStatus'],
+                                          tracking, record['StudentState'])
+            if reason is not None:
+                # Ambiguous/poor tracking may belong to the same person. Reject
+                # samples that were clearly CLOSED under that person's profile.
+                reference = self.monitor.profile if reason == 'UNRELIABLE_EYES_TIMEOUT' else None
+                absent_since = self.watchdog.no_face_since
+                self._begin_calibration(reason, reference, absent_since)
+                return self._collect_calibration(t, face_present, left, right, tracking)
+        return self._monitor_record(record, t)
 
 
 def overlay_line(cv2, frame, msg, row, color=(255, 255, 255)):
@@ -325,6 +621,10 @@ def build_parser():
     p.add_argument('--no-display', action='store_true')
     p.add_argument('--duration', type=float, default=None, help='stop after this many seconds (optional)')
     p.add_argument('--calibration-seconds', type=float, default=10.0)
+    p.add_argument('--recalibrate-after', type=float, default=15.0,
+                   help='seconds of unusable tracking before automatic recalibration (default: 15)')
+    p.add_argument('--no-auto-recalibration', action='store_true',
+                   help='disable automatic retry; the camera-window R key still works')
     p.add_argument('--ear-close-ratio', type=float, default=0.70)
     p.add_argument('--ear-open-ratio', type=float, default=0.80)
     p.add_argument('--closed-seconds', type=float, default=10.0)
@@ -406,8 +706,10 @@ def main():
     args = parser.parse_args()
     if not (0 < args.ear_close_ratio < args.ear_open_ratio < 1.0):
         parser.error('Require 0 < close ratio < open ratio < 1')
-    if args.calibration_seconds <= 0 or args.closed_seconds <= 0 or args.recovery_seconds <= 0:
-        parser.error('Time thresholds must be positive')
+    times = (args.calibration_seconds, args.closed_seconds,
+             args.recovery_seconds, args.recalibrate_after)
+    if not all(math.isfinite(value) and value > 0 for value in times):
+        parser.error('Time thresholds must be finite and positive')
     if not (1 <= args.mean_window <= 15):
         parser.error('--mean-window must be from 1 to 15')
     if not (0 < args.recovery_min_ratio <= args.recovery_mean_ratio < 1):
@@ -421,79 +723,64 @@ def main():
     model_path = Path(args.model)
     if not model_path.is_file():
         raise FileNotFoundError(f'Missing model file: {model_path}. Run from ~/mediapipe_test.')
-    cap = None
-    source = None
-    frame_index = 0
-    file_input = False
-    fps = 30.0
-
-    calibrator = None if args.no_calibration else EyeCalibrator(
-        duration=args.calibration_seconds,
-        close_ratio=args.ear_close_ratio,
-        open_ratio=args.ear_open_ratio)
-    mon = None
-    if args.no_calibration:
-        profile = {
-            'threshold_left': args.threshold, 'threshold_right': args.threshold,
-            'reopen_threshold_left': args.threshold * (args.ear_open_ratio / args.ear_close_ratio),
-            'reopen_threshold_right': args.threshold * (args.ear_open_ratio / args.ear_close_ratio),
-        }
-        mon = StudyMonitor(profile, args.closed_seconds, args.recovery_seconds,
-                       args.mean_window, recovery_mean_ratio=args.recovery_mean_ratio,
-                       recovery_min_ratio=args.recovery_min_ratio)
-
+    session = StudySession(args)
     log_dir = Path(args.log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f'study_{datetime.now().strftime("%Y%m%d_%H%M%S")}.jsonl'
     profile_path = Path(args.profile)
     sender = None
     port = None
+    cap = None
     if args.mqtt_host:
+        # Keep the user's current MQTT sender, including its reconnect settings.
         from mqtt_sender import MQTTSender
         sender = MQTTSender(host=args.mqtt_host, port=args.mqtt_port, topic=args.mqtt_topic)
     last_log = None
     last_state = None
-    last_cal_notice = -1
-    last_cal_sent_t = None
-    last_cal_stage = None
+    last_phase_key = None
+    last_notice = None
+    last_cycle = None
     start_wall = time.monotonic()
+    frame_index = 0
     options = mp.tasks.vision.FaceLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
         running_mode=mp.tasks.vision.RunningMode.IMAGE,
         num_faces=1)
     print(f'[START] Study Monitor v{VERSION}', flush=True)
-    print('[MODE] Startup calibration only; automatic recalibration OFF; IMAGE mode.', flush=True)
-    print(f'[CALIBRATION] Look straight at camera with eyes naturally OPEN for {args.calibration_seconds:g}s.', flush=True)
+    if session.calibration_enabled:
+        print(f'[CALIBRATION] Keep eyes naturally OPEN for {args.calibration_seconds:g}s; normal blinks are OK.', flush=True)
+    if session.calibration_enabled and not args.no_auto_recalibration:
+        print(f'[AUTO RECALIBRATION] Unusable tracking for {args.recalibrate_after:g}s -> new calibration.', flush=True)
+    if not args.no_display:
+        print('[KEYS] Focus camera window: R = new user/recalibrate; Q = quit.', flush=True)
     print(f'[LOG] {log_path}', flush=True)
+
+    def camera_status(status):
+        return {
+            'StudentState': 'Empty', 'DozeTime': 0.0,
+            'SystemStatus': status, 'Calibrating': status != 'CAMERA_ERROR',
+            'CalibSec': 0, 'CalibrationCycle': session.calibration_cycle,
+            'Version': VERSION,
+        }
+
     try:
         if sender:
             sender.connect()
-            # UNO Q can show that the Pi process has started before any face is found.
-            sender.send({
-                'StudentState': 'Empty', 'DozeTime': 0.0,
-                'SystemStatus': 'STARTING', 'Calibrating': True, 'CalibSec': 0,
-            })
+            sender.send(camera_status('STARTING'))
         if args.serial:
             import serial
             port = serial.Serial(args.serial, args.baud, timeout=0.1)
             time.sleep(2)
-        # Report camera initialization even when USB enumeration is delayed.
-        # A 2s heartbeat keeps the UNO Q from mistaking slow USB startup for a dead Pi.
+
         def camera_retry(attempt):
             if sender:
-                sender.send({
-                    'StudentState': 'Empty', 'DozeTime': 0.0,
-                    'SystemStatus': 'STARTING', 'Calibrating': True, 'CalibSec': 0,
-                })
+                sender.send(camera_status('STARTING'))
         try:
             cap, source = open_camera(cv2, args.source, on_retry=camera_retry)
         except Exception:
             if sender:
-                sender.send({
-                    'StudentState': 'Empty', 'DozeTime': 0.0,
-                    'SystemStatus': 'CAMERA_ERROR', 'Calibrating': False, 'CalibSec': 0,
-                })
-                time.sleep(0.3)  # let the MQTT network loop transmit before systemd restart
+                sender.send(camera_status('CAMERA_ERROR'))
+                time.sleep(0.3)
             raise
         file_input = not isinstance(source, int) and not str(source).startswith('/dev/')
         fps = cap.get(cv2.CAP_PROP_FPS) if file_input else 0.0
@@ -506,6 +793,8 @@ def main():
                     ok, frame = cap.read()
                     if not ok:
                         print('[CAMERA] No more frames.', flush=True)
+                        if sender and not file_input:
+                            sender.send(camera_status('CAMERA_ERROR'))
                         break
                     t = frame_index / fps if file_input else time.monotonic()
                     frame_index += 1
@@ -519,68 +808,40 @@ def main():
                     if found:
                         left, right, track = read_eyes(points, w, h)
 
-                    if calibrator is not None and not calibrator.ready:
-                        became_ready = calibrator.observe(t, left, right)
-                        if became_ready:
-                            profile_path.write_text(json.dumps(calibrator.profile, indent=2) + '\n', encoding='utf-8')
-                            mon = StudyMonitor(calibrator.profile, args.closed_seconds,
-                                               args.recovery_seconds, args.mean_window,
-                                               recovery_mean_ratio=args.recovery_mean_ratio,
-                                               recovery_min_ratio=args.recovery_min_ratio)
-                            print('[CALIBRATION OK] ' + json.dumps(calibrator.profile), flush=True)
-                            print('[TEST] OPEN -> CLOSED 3s -> OPEN (Study); then CLOSED 11s -> OPEN (Study).', flush=True)
-                        else:
-                            remaining = calibrator.remaining(t)
-                            # Phase 0: face not yet usable; phase 1: actively collecting
-                            # open-eye samples.  This does not affect EAR or state logic.
-                            phase = 'CALIBRATING' if calibrator.started is not None else 'WAIT_FACE'
-                            elapsed = min(10, max(0, int(calibrator.duration - calibrator.remaining(t))))
-                            if (last_cal_stage != phase or last_cal_sent_t is None or
-                                    t - last_cal_sent_t >= 0.5):
-                                progress = {
-                                    'StudentState': 'Empty', 'DozeTime': 0.0,
-                                    'SystemStatus': phase, 'Calibrating': True,
-                                    'CalibSec': elapsed,
-                                    'CalibrationStatus': phase,
-                                    'TrackingStatus': track,
-                                    'LoggedAt': datetime.now().astimezone().isoformat(timespec='milliseconds'),
-                                }
-                                logfile.write(json.dumps(progress, ensure_ascii=False) + '\n')
-                                logfile.flush()
-                                if sender:
-                                    sender.send(progress)
-                                last_cal_sent_t = t
-                                last_cal_stage = phase
-                            notice = int(remaining)
-                            if notice != last_cal_notice:
-                                print(f'[CALIBRATION] {remaining:.1f}s remaining; samples={len(calibrator.left_samples)}; {track}', flush=True)
-                                last_cal_notice = notice
-                            if not args.no_display:
-                                if points is not None:
-                                    paint_eyes(cv2, frame, points, (0, 255, 255))
-                                overlay_line(cv2, frame, f'CALIBRATE: EYES OPEN {remaining:.1f}s', 0, (0, 255, 255))
-                                overlay_line(cv2, frame, f'Face: {track} / samples: {len(calibrator.left_samples)}', 1)
-                                cv2.imshow('Study Monitor - Eye Test', frame)
-                                if cv2.waitKey(1) & 0xFF == ord('q'):
-                                    break
-                            continue
-
-                    record = mon.update(t, found, left, right, track)
+                    record = session.update(t, found, left, right, track)
                     record['LoggedAt'] = datetime.now().astimezone().isoformat(timespec='milliseconds')
-                    record['Version'] = VERSION
-                    record['CalibrationStatus'] = 'READY' if calibrator is not None else 'SKIPPED'
-                    record['SystemStatus'] = 'MONITORING'
-                    record['Calibrating'] = False
-                    record['CalibSec'] = 0
+                    if session.calibration_cycle != last_cycle:
+                        print(f'[CALIBRATION REQUEST] cycle={session.calibration_cycle} '
+                              f'reason={session.calibration_reason}; keep eyes naturally OPEN.', flush=True)
+                        last_cycle = session.calibration_cycle
+                        last_notice = None
+                    if session.completed_profile is not None:
+                        # Replace only after a complete new baseline exists.
+                        temp_profile = profile_path.with_name(profile_path.name + '.tmp')
+                        temp_profile.write_text(json.dumps(session.completed_profile, indent=2) + '\n', encoding='utf-8')
+                        temp_profile.replace(profile_path)
+                        print('[CALIBRATION OK] ' + json.dumps(session.completed_profile), flush=True)
+                        last_notice = None
+
                     eye_status = record['EyeStatus']
                     state_changed = record['StudentState'] != last_state
+                    phase_key = (record['CalibrationCycle'], record['SystemStatus'],
+                                 record['CalibrationStatus'])
+                    phase_changed = phase_key != last_phase_key
                     if state_changed:
                         print(f'[STATE] {last_state} -> {record["StudentState"]}  '
                               f'eye={eye_status}  closed={record["ClosedSeconds"]:.2f}s  '
                               f'open={record["OpenSeconds"]:.2f}s', flush=True)
                         last_state = record['StudentState']
-                    # Always persist the transition even if it happens between 0.5s samples.
-                    force = state_changed or last_log is None or t - last_log >= 0.5
+                    if record['Calibrating']:
+                        notice = (record['CalibrationStatus'], record['CalibSec'],
+                                  int(math.ceil(record['PrepareRemainingSeconds'])))
+                        if notice != last_notice:
+                            print(f'[CALIBRATION] {record["CalibrationStatus"]} '
+                                  f'{record["CalibSec"]}/{args.calibration_seconds:g}s; '
+                                  f'samples={record["CalibrationSamples"]}; {track}', flush=True)
+                            last_notice = notice
+                    force = state_changed or phase_changed or last_log is None or t - last_log >= 0.5
                     if force:
                         message = json.dumps(record, ensure_ascii=False, separators=(',', ':'))
                         logfile.write(message + '\n')
@@ -591,23 +852,52 @@ def main():
                         if port:
                             port.write((message + '\n').encode('ascii'))
                         last_log = t
+                    last_phase_key = phase_key
+
                     if not args.no_display:
                         if points is not None:
                             color = ((0, 210, 0) if eye_status == 'OPEN' else
                                      (0, 0, 255) if eye_status == 'CLOSED' else (0, 210, 255))
                             paint_eyes(cv2, frame, points, color)
-                        overlay_line(cv2, frame,
-                                     f'State: {record["StudentState"]} / Eye: {eye_status}', 0,
-                                     (0, 255, 0) if record['StudentState'] == 'Study' else (0, 210, 255))
-                        overlay_line(cv2, frame,
-                                     f'EAR L {record["EAR_Left"]} / {record["EAR_Threshold_Left"]:.3f}  '
-                                     f'R {record["EAR_Right"]} / {record["EAR_Threshold_Right"]:.3f}', 1)
-                        overlay_line(cv2, frame,
-                                     f'Closed {record["ClosedSeconds"]:.1f}s  Open {record["OpenSeconds"]:.1f}s', 2)
-                        overlay_line(cv2, frame, f'Tracking: {track}', 3)
+                        if record['Calibrating']:
+                            stage = record['CalibrationStatus']
+                            if stage == 'PREPARE':
+                                title = f'GET READY: EYES OPEN in {record["PrepareRemainingSeconds"]:.1f}s'
+                            elif stage == 'CALIBRATING':
+                                elapsed = args.calibration_seconds - record['CalibrationRemainingSeconds']
+                                title = f'CALIBRATING {elapsed:.1f}/{args.calibration_seconds:g}s'
+                            elif stage == 'WAIT_EYES_OPEN':
+                                title = 'OPEN EYES - waiting for usable samples'
+                            else:
+                                title = 'WAIT FOR FACE - keep eyes naturally OPEN'
+                            overlay_line(cv2, frame, title, 0, (0, 255, 255))
+                            overlay_line(cv2, frame, 'Keep normal study posture; blinks are OK', 1)
+                            overlay_line(cv2, frame,
+                                         f'Face: {track} / samples: {record["CalibrationSamples"]}', 2)
+                            overlay_line(cv2, frame,
+                                         f'Calibration #{record["CalibrationCycle"]}: {record["CalibrationReason"]}', 3)
+                        else:
+                            overlay_line(cv2, frame,
+                                         f'State: {record["StudentState"]} / Eye: {eye_status}', 0,
+                                         (0, 255, 0) if record['StudentState'] == 'Study' else (0, 210, 255))
+                            overlay_line(cv2, frame,
+                                         f'EAR L {record["EAR_Left"]} / {record["EAR_Threshold_Left"]:.3f}  '
+                                         f'R {record["EAR_Right"]} / {record["EAR_Threshold_Right"]:.3f}', 1)
+                            overlay_line(cv2, frame,
+                                         f'Closed {record["ClosedSeconds"]:.1f}s  Open {record["OpenSeconds"]:.1f}s', 2)
+                            overlay_line(cv2, frame, f'Tracking: {track}', 3)
+                            countdown = record['RecalibrationInSeconds']
+                            if countdown is not None:
+                                overlay_line(cv2, frame, f'Auto recalibration in {countdown:.1f}s', 4, (0, 255, 255))
+                            elif record['RecalibrationBlocked']:
+                                overlay_line(cv2, frame, 'Dozzy: automatic recalibration is paused', 4, (0, 255, 255))
+                        overlay_line(cv2, frame, 'R: recalibrate / next user    Q: quit', 5)
                         cv2.imshow('Study Monitor - Eye Test', frame)
-                        if cv2.waitKey(1) & 0xFF == ord('q'):
+                        key = cv2.waitKey(1) & 0xFF
+                        if key in (ord('q'), ord('Q')):
                             break
+                        if key in (ord('r'), ord('R')):
+                            session.request_recalibration()
     except KeyboardInterrupt:
         print('[STOP] Keyboard interrupt.', flush=True)
     finally:
@@ -620,7 +910,7 @@ def main():
         if sender:
             sender.close()
         print(f'[LOG SAVED] {log_path}', flush=True)
-        if calibrator is not None and calibrator.ready:
+        if session.calibrator is not None and session.calibrator.ready:
             print(f'[PROFILE SAVED] {profile_path}', flush=True)
 
 
